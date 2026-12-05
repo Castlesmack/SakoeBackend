@@ -1,0 +1,16 @@
+# Environment variables
+.env
+.env.local
+
+# Go build & test artifacts
+/sakoebackend
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# OS files
+.DS_Store
