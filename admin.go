@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -23,6 +25,12 @@ type AdminStats struct {
 	MerchantUsers  int64 `json:"merchant_users"`
 	AdminUsers     int64 `json:"admin_users"`
 	UserAccounts   int64 `json:"user_accounts"`
+}
+
+type TopUpRequest struct {
+	Amount        int64  `json:"amount"`
+	PaymentMethod string `json:"payment_method"`
+	ProofURL      string `json:"proof_url"`
 }
 
 func (h *AdminHandler) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
@@ -171,6 +179,99 @@ func (h *AdminHandler) deleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (h *AdminHandler) topUp(w http.ResponseWriter, r *http.Request) {
+	var req TopUpRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		return
+	}
+	if req.Amount <= 0 {
+		writeJSON(w, http.StatusBadRequest, errorResponse{"amount must be greater than zero"})
+		return
+	}
+
+	id := r.PathValue("id")
+	paymentMethod := strings.TrimSpace(req.PaymentMethod)
+	proofURL := strings.TrimSpace(req.ProofURL)
+
+	tx, err := h.db.BeginTx(r.Context(), pgx.TxOptions{})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, errorResponse{"failed to start top-up"})
+		return
+	}
+	defer tx.Rollback(r.Context())
+
+	var balanceBefore, balanceAfter int64
+	var username, email, role string
+	var isMerchant bool
+	if err := tx.QueryRow(r.Context(), `
+		SELECT username, email, role, is_merchant, balance
+		FROM users
+		WHERE id = $1
+		FOR UPDATE
+	`, id).Scan(&username, &email, &role, &isMerchant, &balanceBefore); err != nil {
+		writeJSON(w, http.StatusNotFound, errorResponse{"user not found"})
+		return
+	}
+
+	if req.Amount > 9223372036854775807-balanceBefore {
+		writeJSON(w, http.StatusBadRequest, errorResponse{"top-up amount exceeds the maximum balance"})
+		return
+	}
+	balanceAfter = balanceBefore + req.Amount
+
+	if _, err := tx.Exec(r.Context(), `
+		UPDATE users
+		SET balance = $1, updated_at = CURRENT_TIMESTAMP
+		WHERE id = $2
+	`, balanceAfter, id); err != nil {
+		writeJSON(w, http.StatusInternalServerError, errorResponse{"failed to update balance"})
+		return
+	}
+
+	adminID := ""
+	if authorization := r.Header.Get("Authorization"); strings.HasPrefix(authorization, "Bearer ") {
+		tokenString := strings.TrimSpace(strings.TrimPrefix(authorization, "Bearer "))
+		if token, err := jwt.Parse(tokenString, func(token *jwt.Token) (any, error) {
+			return h.jwtSecret, nil
+		}); err == nil && token.Valid {
+			if claims, ok := token.Claims.(jwt.MapClaims); ok {
+				adminID, _ = claims["sub"].(string)
+			}
+		}
+	}
+
+	var adminUUID any
+	if adminID == "" {
+		adminUUID = nil
+	} else {
+		adminUUID = adminID
+	}
+
+	if _, err := tx.Exec(r.Context(), `
+		INSERT INTO update_saldo (user_id, admin_id, payment_method, proof_url, amount, balance_before, balance_after)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`, id, adminUUID, paymentMethod, proofURL, req.Amount, balanceBefore, balanceAfter); err != nil {
+		writeJSON(w, http.StatusInternalServerError, errorResponse{"failed to record top-up"})
+		return
+	}
+
+	if err := tx.Commit(r.Context()); err != nil {
+		writeJSON(w, http.StatusInternalServerError, errorResponse{"failed to commit top-up"})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "success",
+		"user": map[string]any{
+			"id": id, "username": username, "email": email, "role": role,
+			"is_merchant": isMerchant,
+		},
+		"amount": req.Amount,
+		"balance_before": balanceBefore,
+		"balance_after": balanceAfter,
+	})
 }
 
 func (h *AdminHandler) stats(w http.ResponseWriter, r *http.Request) {

@@ -57,6 +57,7 @@ func main() {
 	mux.HandleFunc("GET /api/admin/users", admin.requireAdmin(admin.listUsers))
 	mux.HandleFunc("GET /api/admin/users/{id}", admin.requireAdmin(admin.getUser))
 	mux.HandleFunc("PATCH /api/admin/users/{id}", admin.requireAdmin(admin.updateUser))
+	mux.HandleFunc("POST /api/admin/users/{id}/topup", admin.requireAdmin(admin.topUp))
 	mux.HandleFunc("DELETE /api/admin/users/{id}", admin.requireAdmin(admin.deleteUser))
 
 	port := os.Getenv("PORT")
